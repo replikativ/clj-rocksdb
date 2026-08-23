@@ -160,12 +160,22 @@
 
 (defrecord DB
   [^RocksDB db
+   ;; RETAINED, and not merely tidiness. `RocksDB/open` does NOT take ownership of
+   ;; the `Options` handed to it — the native database keeps a pointer to it, so if
+   ;; the Java object is collected while the database is open, the next call into
+   ;; RocksDB reaches freed memory. It shows up as `pure virtual method called` and
+   ;; an abort, with no Java stack trace to work from, which is how it announced
+   ;; itself here. Holding it in the record keeps it alive exactly as long as the
+   ;; database, and it is closed after.
+   ^Options options
    key-decoder
    key-encoder
    val-decoder
    val-encoder]
   Closeable
-  (close [_] (.close db))
+  (close [_]
+    (.close db)
+    (when options (.close ^Options options)))
   IRocksDB
   (db- [_]
     db)
@@ -306,7 +316,8 @@
          create-if-missing? true
          error-if-exists? false}
     :as options}]
-  (->DB
+  (let [db-options (doto (Options.) (.setCreateIfMissing (boolean create-if-missing?)))]
+   (->DB
     ;; BEHAVIOUR-PRESERVING, deliberately. The options in this signature have never
     ;; reached RocksDB: `directory` sat INSIDE the `let` whose value was handed to
     ;; `open`, so the ONE-argument overload was selected and the `Options` built
@@ -318,19 +329,19 @@
     ;; exercised since it was written, so it does not survive contact: at least
     ;; `:block-size` calls `.setArenablockSize`, which does not exist on `Options`.
     ;; That is worth fixing on its own, not as a side effect of adding transactions.
-    (let [opts (doto (Options.) (.setCreateIfMissing (boolean create-if-missing?)))]
-      (if (:transactional? options)
-        ;; An OptimisticTransactionDB IS a RocksDB, so every operation below works
-        ;; unchanged; it only ADDS `beginTransaction`. Optimistic rather than
-        ;; pessimistic because konserve's fenced writes are expected to succeed:
-        ;; conflicts are the exception, so paying for locks on every write would be
-        ;; the wrong trade. Conflicts surface at commit instead.
-        (OptimisticTransactionDB/open opts ^String directory)
-        (RocksDB/open opts ^String directory)))
+    (if (:transactional? options)
+      ;; An OptimisticTransactionDB IS a RocksDB, so every operation below works
+      ;; unchanged; it only ADDS `beginTransaction`. Optimistic rather than
+      ;; pessimistic because konserve's fenced writes are expected to succeed:
+      ;; conflicts are the exception, so paying for locks on every write would be
+      ;; the wrong trade. Conflicts surface at commit instead.
+      (OptimisticTransactionDB/open db-options ^String directory)
+      (RocksDB/open db-options ^String directory))
+    db-options
     key-decoder
     key-encoder
     val-decoder
-    val-encoder))
+    val-encoder)))
 
 (defn compare-and-put!
   "Write every pair in `kvs` atomically, but only if `key` currently holds `expected`
