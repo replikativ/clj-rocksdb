@@ -104,7 +104,7 @@
   (^:private multi-get- [_ ks])
   (^:private put- [_ k v options])
   (^:private del- [_ k options])
-  (^:private cas- [_ k expected new-v])
+  (^:private cas- [_ k expected kvs])
   (^:private snapshot- [_]))
 
 (defrecord Snapshot
@@ -160,12 +160,22 @@
 
 (defrecord DB
   [^RocksDB db
+   ;; RETAINED, and not merely tidiness. `RocksDB/open` does NOT take ownership of
+   ;; the `Options` handed to it — the native database keeps a pointer to it, so if
+   ;; the Java object is collected while the database is open, the next call into
+   ;; RocksDB reaches freed memory. It shows up as `pure virtual method called` and
+   ;; an abort, with no Java stack trace to work from, which is how it announced
+   ;; itself here. Holding it in the record keeps it alive exactly as long as the
+   ;; database, and it is closed after.
+   ^Options options
    key-decoder
    key-encoder
    val-decoder
    val-encoder]
   Closeable
-  (close [_] (.close db))
+  (close [_]
+    (.close db)
+    (when options (.close ^Options options)))
   IRocksDB
   (db- [_]
     db)
@@ -173,7 +183,7 @@
     (let [k (bs/to-byte-array (key-encoder k))]
       (some-> (.get db k)
               val-decoder)))
-  (cas- [_ k expected new-v]
+  (cas- [_ k expected kvs]
     (when-not (instance? OptimisticTransactionDB db)
       (throw (ex-info (str "This database was not opened for transactions, so it cannot "
                            "compare-and-set. Pass `:transactional? true` to `create-db`.")
@@ -194,11 +204,20 @@
               (if (if expected-bytes
                     (java.util.Arrays/equals ^bytes current ^bytes expected-bytes)
                     (nil? current))
-                (do (.put txn kb (bs/to-byte-array (val-encoder new-v)))
-                    ;; Throws when another writer touched the key since the read
-                    ;; above; that is the other half of the compare-and-set.
-                    (.commit txn)
-                    true)
+                (do
+                  ;; EVERY pair in one transaction. A caller whose logical value
+                  ;; spans several keys — konserve stores a blob as its metadata
+                  ;; under one key and its value under another — needs them to land
+                  ;; together or not at all, and needs the fence to cover the whole
+                  ;; set rather than just the key it compared.
+                  (doseq [[wk wv] kvs]
+                    (.put txn
+                          (bs/to-byte-array (key-encoder wk))
+                          (bs/to-byte-array (val-encoder wv))))
+                  ;; Throws when another writer touched the compared key since the
+                  ;; read above; that is the other half of the compare-and-set.
+                  (.commit txn)
+                  true)
                 (do (.rollback txn) false)))
             (catch RocksDBException e
               (.rollback txn)
@@ -297,7 +316,8 @@
          create-if-missing? true
          error-if-exists? false}
     :as options}]
-  (->DB
+  (let [db-options (doto (Options.) (.setCreateIfMissing (boolean create-if-missing?)))]
+   (->DB
     ;; BEHAVIOUR-PRESERVING, deliberately. The options in this signature have never
     ;; reached RocksDB: `directory` sat INSIDE the `let` whose value was handed to
     ;; `open`, so the ONE-argument overload was selected and the `Options` built
@@ -309,19 +329,33 @@
     ;; exercised since it was written, so it does not survive contact: at least
     ;; `:block-size` calls `.setArenablockSize`, which does not exist on `Options`.
     ;; That is worth fixing on its own, not as a side effect of adding transactions.
-    (let [opts (doto (Options.) (.setCreateIfMissing (boolean create-if-missing?)))]
-      (if (:transactional? options)
-        ;; An OptimisticTransactionDB IS a RocksDB, so every operation below works
-        ;; unchanged; it only ADDS `beginTransaction`. Optimistic rather than
-        ;; pessimistic because konserve's fenced writes are expected to succeed:
-        ;; conflicts are the exception, so paying for locks on every write would be
-        ;; the wrong trade. Conflicts surface at commit instead.
-        (OptimisticTransactionDB/open opts ^String directory)
-        (RocksDB/open opts ^String directory)))
+    (if (:transactional? options)
+      ;; An OptimisticTransactionDB IS a RocksDB, so every operation below works
+      ;; unchanged; it only ADDS `beginTransaction`. Optimistic rather than
+      ;; pessimistic because konserve's fenced writes are expected to succeed:
+      ;; conflicts are the exception, so paying for locks on every write would be
+      ;; the wrong trade. Conflicts surface at commit instead.
+      (OptimisticTransactionDB/open db-options ^String directory)
+      (RocksDB/open db-options ^String directory))
+    db-options
     key-decoder
     key-encoder
     val-decoder
-    val-encoder))
+    val-encoder)))
+
+(defn compare-and-put!
+  "Write every pair in `kvs` atomically, but only if `key` currently holds `expected`
+   — or, when `expected` is `:clj-rocksdb/absent`, only if `key` is not present.
+   Returns true when the write happened, false when it was refused.
+
+   The fence is on ONE key; the write may span several. That is what a caller needs
+   whose logical value is stored across more than one key — konserve keeps a blob's
+   metadata under one key and its value under another, and both must land together
+   or not at all, under the same fence.
+
+   See [[compare-and-set!]] for the single-key case and for what is enforced."
+  [db key expected kvs]
+  (cas- db key expected kvs))
 
 (defn compare-and-set!
   "Set `key` to `new-value` only if it currently holds `expected` — or, when `expected`
@@ -341,7 +375,7 @@
    A commit conflict is reported as `false`, not raised: it is the refusal, not a
    failure of the operation."
   [db key expected new-value]
-  (cas- db key expected new-value))
+  (cas- db key expected {key new-value}))
 
 (def absent
   "The `expected` value for [[compare-and-set!]] meaning THE KEY MUST NOT EXIST."
