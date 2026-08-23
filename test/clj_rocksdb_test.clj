@@ -180,3 +180,17 @@
         (is (pos? @conflicts)
             (str "the threads must actually have contended (" @conflicts
                  " conflicts); a run with none proves nothing"))))))
+
+(deftest test-compare-and-put-writes-every-key-or-none
+  ;; The fence is on one key; the write spans several. Both must land under it,
+  ;; which is what a value stored across more than one key needs.
+  (with-transactional-db
+    (fn [db]
+      (r/put db :meta {:rev 1})
+      (is (true? (r/compare-and-put! db :meta {:rev 1} {:meta {:rev 2} :value :v2})))
+      (is (= {:rev 2} (r/get db :meta)))
+      (is (= :v2 (r/get db :value)) "the second key landed under the same fence")
+      (is (false? (r/compare-and-put! db :meta {:rev 1} {:meta {:rev 3} :value :v3}))
+          "a stale expectation is refused")
+      (is (= {:rev 2} (r/get db :meta)) "and neither key moved")
+      (is (= :v2 (r/get db :value))))))
