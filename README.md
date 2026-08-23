@@ -12,12 +12,12 @@ The source code and documentation is based on [Factual/clj-leveldb](https://gith
 
 **deps.edn:**
 ```clj
-io.replikativ/clj-rocksdb {:mvn/version "0.1.33"}
+org.replikativ/clj-rocksdb {:mvn/version "0.1.33"}
 ```
 
 **Leiningen:**
 ```clj
-[io.replikativ/clj-rocksdb "0.1.33"]
+[org.replikativ/clj-rocksdb "0.1.33"]
 ```
 
 To create or access a database, use `clj-rocksdb/create-db`.
@@ -83,3 +83,26 @@ Syncing writes to disk can be forced via `sync`, and compaction can be forced vi
 Originally by [kotyo](https://github.com/kotyo/clj-rocksdb).
 
 EPL-v1.0 - Distributed under the Eclipse Public License, the same as Clojure.
+
+## Compare-and-set
+
+Open the database with `:transactional? true` and you get an atomic
+compare-and-set, built on RocksDB's `OptimisticTransactionDB`:
+
+```clojure
+(def db (r/create-db "/tmp/db" {:transactional? true
+                                :key-encoder nippy/freeze :key-decoder nippy/thaw
+                                :val-encoder nippy/freeze :val-decoder nippy/thaw}))
+
+(r/compare-and-set! db :k r/absent :first)   ;; => true,  only if the key is absent
+(r/compare-and-set! db :k :first  :second)   ;; => true,  only if it still holds :first
+(r/compare-and-set! db :k :first  :third)    ;; => false, it holds :second now
+```
+
+Both halves of the compare-and-set are enforced. The stored value is compared against
+what you expected, and the read is taken with `getForUpdate` so it becomes a precondition
+of the commit — a write by anyone else between your read and your commit refuses the
+transaction. A refusal is `false`, not an exception; it is the answer, not a failure.
+
+The option costs nothing when unused: an `OptimisticTransactionDB` *is* a `RocksDB`, so
+every other operation behaves identically.
