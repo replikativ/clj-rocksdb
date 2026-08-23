@@ -118,3 +118,65 @@
     (r/put db {:key i} {:val i}))
   (with-open [it (r/iterator db)]
     (is (= 10000 (count it)))))
+
+;;; Compare-and-set. Its own database per test, since it needs
+;;; `:transactional? true` and the shared fixture opens a plain RocksDB.
+
+(defn- with-transactional-db
+  "Open a transactional database, run `f` with it, and clean up."
+  [f]
+  (let [dir (str "/tmp/clj-rocks-cas-" (UUID/randomUUID) "/")
+        db (r/create-db dir {:transactional? true
+                             :create-if-missing? true
+                             :key-encoder nippy/freeze
+                             :key-decoder nippy/thaw
+                             :val-encoder nippy/freeze
+                             :val-decoder nippy/thaw})]
+    (try (f db)
+         (finally (.close db) (delete-files-recursively dir)))))
+
+(deftest test-compare-and-set
+  (with-transactional-db
+    (fn [db]
+      (is (true? (r/compare-and-set! db :k r/absent :one))
+          "create-if-absent succeeds on a missing key")
+      (is (= :one (r/get db :k)))
+      (is (false? (r/compare-and-set! db :k r/absent :two))
+          "and is refused once the key exists")
+      (is (= :one (r/get db :k)) "the refused write must not have landed")
+      (is (true? (r/compare-and-set! db :k :one :three))
+          "a write on the value we read succeeds")
+      (is (false? (r/compare-and-set! db :k :one :four))
+          "the same expectation a second time is refused")
+      (is (= :three (r/get db :k)) "the loser must not have overwritten the winner"))))
+
+(deftest test-compare-and-set-requires-a-transactional-db
+  (is (thrown? clojure.lang.ExceptionInfo (r/compare-and-set! db :k r/absent :v))
+      "a plain database refuses rather than writing unconditionally"))
+
+(deftest test-compare-and-set-under-contention
+  ;; The point of `getForUpdate`. Threads read, then write against what they read;
+  ;; without the commit precondition two of them can read the same value and both
+  ;; succeed, losing an increment. Asserted on the count AND on conflicts actually
+  ;; having happened, so a run that never raced cannot pass for the wrong reason.
+  (with-transactional-db
+    (fn [db]
+      (let [threads 4
+            per-thread 50
+            conflicts (atom 0)]
+        (r/put db :counter 0)
+        (let [fs (doall
+                  (for [_ (range threads)]
+                    (future
+                      (dotimes [_ per-thread]
+                        (loop []
+                          (let [current (r/get db :counter)]
+                            (when-not (r/compare-and-set! db :counter current (inc current))
+                              (swap! conflicts inc)
+                              (recur))))))))]
+          (doseq [f fs] @f))
+        (is (= (* threads per-thread) (r/get db :counter))
+            "no increment may be lost")
+        (is (pos? @conflicts)
+            (str "the threads must actually have contended (" @conflicts
+                 " conflicts); a run with none proves nothing"))))))

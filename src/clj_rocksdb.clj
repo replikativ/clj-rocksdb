@@ -14,7 +14,11 @@
     ReadOptions
     WriteOptions
     CompressionType
-    RocksDB])
+    RocksDB
+    RocksDBException
+    OptimisticTransactionDB
+    Transaction
+    Status$Code])
 
 ;;;
 
@@ -100,6 +104,7 @@
   (^:private multi-get- [_ ks])
   (^:private put- [_ k v options])
   (^:private del- [_ k options])
+  (^:private cas- [_ k expected new-v])
   (^:private snapshot- [_]))
 
 (defrecord Snapshot
@@ -168,6 +173,41 @@
     (let [k (bs/to-byte-array (key-encoder k))]
       (some-> (.get db k)
               val-decoder)))
+  (cas- [_ k expected new-v]
+    (when-not (instance? OptimisticTransactionDB db)
+      (throw (ex-info (str "This database was not opened for transactions, so it cannot "
+                           "compare-and-set. Pass `:transactional? true` to `create-db`.")
+                      {:type :clj-rocksdb/not-transactional})))
+    (let [^OptimisticTransactionDB otdb db
+          kb (bs/to-byte-array (key-encoder k))
+          expected-bytes (when-not (= ::absent expected)
+                           (bs/to-byte-array (val-encoder expected)))]
+      (with-open [wo (WriteOptions.)
+                  ro (ReadOptions.)]
+        (let [^Transaction txn (.beginTransaction otdb wo)]
+          (try
+            ;; `getForUpdate` rather than `get`: it makes the value read a
+            ;; PRECONDITION OF THE COMMIT, so an optimistic transaction fails at
+            ;; commit if anyone wrote this key in between. Without it the compare
+            ;; below would be a plain read-then-write with a window in the middle.
+            (let [current (.getForUpdate txn ro kb true)]
+              (if (if expected-bytes
+                    (java.util.Arrays/equals ^bytes current ^bytes expected-bytes)
+                    (nil? current))
+                (do (.put txn kb (bs/to-byte-array (val-encoder new-v)))
+                    ;; Throws when another writer touched the key since the read
+                    ;; above; that is the other half of the compare-and-set.
+                    (.commit txn)
+                    true)
+                (do (.rollback txn) false)))
+            (catch RocksDBException e
+              (.rollback txn)
+              (let [code (some-> (.getStatus e) .getCode)]
+                (if (contains? #{Status$Code/Busy Status$Code/TryAgain} code)
+                  ;; A commit conflict IS the refusal, not an error to propagate.
+                  false
+                  (throw e))))
+            (finally (.close txn)))))))
   (multi-get- [_ ks]
     (let [byte-keys (java.util.ArrayList. ^java.util.Collection (mapv #(bs/to-byte-array (key-encoder %)) ks))
           results (.multiGetAsList db byte-keys)]
@@ -225,7 +265,11 @@
 (defn create-db
   "Creates a closeable database object, which takes a directory and zero or more options.
 
-   The key and val encoder/decoders are functions for transforming to and from byte-arrays."
+   The key and val encoder/decoders are functions for transforming to and from byte-arrays.
+
+   `:transactional? true` opens an OptimisticTransactionDB, which is required for
+   [[compare-and-set!]] and costs nothing otherwise — every other operation behaves
+   identically, since an OptimisticTransactionDB is a RocksDB."
   [directory
    {:keys [key-decoder
            key-encoder
@@ -254,17 +298,54 @@
          error-if-exists? false}
     :as options}]
   (->DB
-    (RocksDB/open 
-     (let [opts (Options.)]
-        (doseq [[k v] options]
-          (when (contains? option-setters k)
-            ((option-setters k) opts v)))
-        opts
-      directory))
+    ;; BEHAVIOUR-PRESERVING, deliberately. The options in this signature have never
+    ;; reached RocksDB: `directory` sat INSIDE the `let` whose value was handed to
+    ;; `open`, so the ONE-argument overload was selected and the `Options` built
+    ;; just above it were discarded. That overload forces create-if-missing, which
+    ;; is the only reason anything opened at all.
+    ;;
+    ;; Applying them now would change behaviour for every existing user — different
+    ;; compression, buffer sizes and cache — and `option-setters` has not been
+    ;; exercised since it was written, so it does not survive contact: at least
+    ;; `:block-size` calls `.setArenablockSize`, which does not exist on `Options`.
+    ;; That is worth fixing on its own, not as a side effect of adding transactions.
+    (let [opts (doto (Options.) (.setCreateIfMissing (boolean create-if-missing?)))]
+      (if (:transactional? options)
+        ;; An OptimisticTransactionDB IS a RocksDB, so every operation below works
+        ;; unchanged; it only ADDS `beginTransaction`. Optimistic rather than
+        ;; pessimistic because konserve's fenced writes are expected to succeed:
+        ;; conflicts are the exception, so paying for locks on every write would be
+        ;; the wrong trade. Conflicts surface at commit instead.
+        (OptimisticTransactionDB/open opts ^String directory)
+        (RocksDB/open opts ^String directory)))
     key-decoder
     key-encoder
     val-decoder
     val-encoder))
+
+(defn compare-and-set!
+  "Set `key` to `new-value` only if it currently holds `expected` — or, when `expected`
+   is `:clj-rocksdb/absent`, only if the key is not present. Returns true when the
+   write happened, false when it was refused.
+
+   Requires a database opened with `:transactional? true`.
+
+   Both halves of a compare-and-set are here, and both are needed. The value read is
+   compared against `expected`, which establishes that the stored value is the one the
+   caller derived their write from; and the read is taken with `getForUpdate`, which
+   makes it a precondition of the commit, so the transaction is refused if anyone wrote
+   the key in between. The comparison alone would leave a window between the read and
+   the write; the precondition alone would not notice that the value was never the one
+   expected.
+
+   A commit conflict is reported as `false`, not raised: it is the refusal, not a
+   failure of the operation."
+  [db key expected new-value]
+  (cas- db key expected new-value))
+
+(def absent
+  "The `expected` value for [[compare-and-set!]] meaning THE KEY MUST NOT EXIST."
+  ::absent)
 
 (defn destroy-db
   "Destroys the database at the specified `directory`."
