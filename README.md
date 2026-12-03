@@ -23,18 +23,32 @@ org.replikativ/clj-rocksdb {:mvn/version "0.1.33"}
 To create or access a database, use `clj-rocksdb/create-db`.
 The returned database object can be used with `clj-rocksdb/get`, `multi-get`, `put`, `delete`, `batch`, and `iterator`.
 
-By default, RocksDB stores keys and values as byte arrays. You can define custom encoders and decoders in `create-db`:
+RocksDB stores keys and values as byte arrays, and by default so does this
+wrapper: the encoders and decoders are `identity`. (A string passed in is
+written as its UTF-8 bytes, but comes back as a byte array.) You can define
+your own in `create-db`, for example to use UTF-8 strings:
 
 ```clj
-clj-rocksdb> (def db (create-db "/tmp/rocksdb" 
-                       {:key-encoder taoensso.nippy/freeze :key-decoder taoensso.nippy/thaw 
-                        :val-encoder taoensso.nippy/freeze :val-decoder taoensso.nippy/thaw}))
+clj-rocksdb> (defn utf8 ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+clj-rocksdb> (defn from-utf8 [^bytes ba] (String. ba java.nio.charset.StandardCharsets/UTF_8))
+clj-rocksdb> (def db (create-db "/tmp/rocksdb"
+                       {:key-encoder utf8 :key-decoder from-utf8
+                        :val-encoder utf8 :val-decoder from-utf8}))
 #'clj-rocksdb/db
 clj-rocksdb> (put db "a" "b")
 nil
 clj-rocksdb> (get db "a")
 "b"
 ```
+
+Key order is RocksDB's bytewise order of the encoded keys, which is what
+`iterator` ranges follow.
+
+A decoder that deserializes, such as `nippy/thaw`, trusts whatever bytes are
+in the store: anyone who can write to the database directory chooses what it
+reconstructs, and deserializers have had remote-code-execution bugs. Prefer
+raw bytes or a data-only format. If you do use nippy, use 3.10.0 or later and
+pass `thaw` a restrictive `:serializable-allowlist`.
 
 Both `put` and `delete` can take multiple values, which will be written in batch:
 
@@ -91,13 +105,17 @@ compare-and-set, built on RocksDB's `OptimisticTransactionDB`:
 
 ```clojure
 (def db (r/create-db "/tmp/db" {:transactional? true
-                                :key-encoder nippy/freeze :key-decoder nippy/thaw
-                                :val-encoder nippy/freeze :val-decoder nippy/thaw}))
+                                :key-encoder utf8 :key-decoder from-utf8
+                                :val-encoder utf8 :val-decoder from-utf8}))
 
-(r/compare-and-set! db :k r/absent :first)   ;; => true,  only if the key is absent
-(r/compare-and-set! db :k :first  :second)   ;; => true,  only if it still holds :first
-(r/compare-and-set! db :k :first  :third)    ;; => false, it holds :second now
+(r/compare-and-set! db "k" r/absent "first")   ;; => true,  only if the key is absent
+(r/compare-and-set! db "k" "first" "second")   ;; => true,  only if it still holds "first"
+(r/compare-and-set! db "k" "first" "third")    ;; => false, it holds "second" now
 ```
+
+The comparison is on bytes: `expected` is encoded with the value encoder and
+compared with the stored bytes, so the encoder has to give equal values equal
+bytes.
 
 Both halves of the compare-and-set are enforced. The stored value is compared against
 what you expected, and the read is taken with `getForUpdate` so it becomes a precondition
